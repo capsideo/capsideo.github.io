@@ -1,0 +1,105 @@
+name: Hub website
+
+# Builds the Capsideo hub website from the public capsideo/hub repository and deploys it to the
+# Pages of this repository, https://capsideo.github.io/. No credential is involved: the hub is read
+# anonymously and the deployment uses this run's own OIDC token.
+#
+# Every hour the workflow computes a build id from the hub's main commit and its latest successful
+# publication (publish-release) and compares it with /build-id.txt on the live site; it builds only
+# when they differ. The engine version is the CAPSIDEO_REF pinned in the hub's publish-release
+# workflow, so a new engine reaches the site with the hub commit that adopts it. To publish at once:
+#   gh workflow run site.yaml -R capsideo/capsideo.github.io
+# (the manual run always builds).
+#
+# GitHub disables scheduled workflows after 60 days without activity in a public repository and
+# warns the maintainers by e-mail; re-enable it under Actions → Hub website.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  HUB: capsideo/hub
+  SITE: https://capsideo.github.io
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      build_id: ${{ steps.id.outputs.build_id }}
+      changed: ${{ steps.id.outputs.changed }}
+    steps:
+      - id: id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$HUB/commits/main" --jq .sha)
+          run=$(gh api "repos/$HUB/actions/workflows/publish-release.yaml/runs?status=success&per_page=1" \
+                  --jq '.workflow_runs[0].id // "none"')
+          id="hub-${sha}-publish-${run}"
+          live=$(curl -fsS "$SITE/build-id.txt" 2>/dev/null | tr -d '[:space:]' || true)
+          echo "build id: $id"
+          echo "live:     ${live:-<none>}"
+          changed=true
+          if [ "$EVENT" = schedule ] && [ "$id" = "$live" ]; then changed=false; fi
+          echo "build_id=$id" >> "$GITHUB_OUTPUT"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the hub at the commit of the build id
+        env:
+          BUILD_ID: ${{ needs.check.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          sha=$(echo "$BUILD_ID" | sed -E 's/^hub-([0-9a-f]{40})-.*/\1/')
+          git init -q hub
+          git -C hub fetch -q --depth 1 "https://github.com/$HUB.git" "$sha"
+          git -C hub checkout -q FETCH_HEAD
+          ref=$(sed -nE 's/^[[:space:]]*CAPSIDEO_REF:[[:space:]]*([0-9a-f]{40}).*/\1/p' hub/.github/workflows/publish-release.yaml | head -1)
+          [ -n "$ref" ] || { echo "CAPSIDEO_REF not found in the hub publish workflow" >&2; exit 1; }
+          echo "CAPSIDEO_REF=$ref" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Capsideo CLI
+        run: uv tool install "git+https://github.com/capsideo/capsideo.git@${CAPSIDEO_REF}"
+      - name: Build site
+        env:
+          BUILD_ID: ${{ needs.check.outputs.build_id }}
+        run: |
+          capsideo site --hub hub --out _site --resolve-digests
+          echo "$BUILD_ID" > _site/build-id.txt
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
